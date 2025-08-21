@@ -76,11 +76,11 @@ class InferenceCLI:
     def _load_models(self):
         # Target model
         target_model = "meta-llama/Llama-3.2-3B-Instruct"
-        target_quantize = QuantoConfig(weights="int8")  # QuantoConfig(weights="int8")  None
+        target_quantize = None  # Disable quantization for now
         
         # Drafter model
         drafter_model = "meta-llama/Llama-3.2-1B-Instruct"
-        drafter_quantize = QuantoConfig(weights="int8")  # QuantoConfig(weights="int8") None
+        drafter_quantize = None  # Disable quantization for now
 
         print(colored("Target model:", on_color="on_yellow"), target_model)
         print(colored("Drafter model:", on_color="on_yellow"), drafter_model)
