@@ -6,7 +6,7 @@ from transformers import AutoTokenizer, AutoModelForCausalLM
 from utils.logits_processor import GreedyProcessor, NucleusProcessor
 
 class TargetServer:
-    def __init__(self, port=12345, device="cuda:0"):
+    def __init__(self, port=5001, device="cuda:0"):
         """
         Target Server - Runs on RTX 2090
         Receives draft tokens and performs verification using target model
@@ -14,15 +14,19 @@ class TargetServer:
         self.port = port
         self.device = device
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)  # Increase receive buffer
         self.sock.bind(('', port))
         
-        # Load target model (larger, slower model)
+        # Load target model (larger, slower model) - matching DialoGPT family
         print(f"Loading target model on {device}...")
-        self.tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-3.2-3B-Instruct")
+        self.tokenizer = AutoTokenizer.from_pretrained("microsoft/DialoGPT-medium")
+        if self.tokenizer.pad_token is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
         self.target = AutoModelForCausalLM.from_pretrained(
-            "meta-llama/Llama-3.2-3B-Instruct",
+            "microsoft/DialoGPT-medium",  # Larger model in same family
             device_map=device,
-            torch_dtype=torch.float16
+            torch_dtype=torch.float16 if device != "cpu" else torch.float32,
+            use_safetensors=True  # Use safe tensor format to avoid security issues
         )
         self.target.eval()
         
@@ -32,60 +36,76 @@ class TargetServer:
         print(f"Target server listening on port {port}...")
         print("Target server initialized successfully!")
     
-    def verify_drafts(self, input_ids, drafts, current_position):
+    def verify_drafts(self, input_ids, drafts, current_position, q_probs=None):
         """
         Verify draft tokens using target model
         This is where the parallel verification happens!
         """
         gamma = len(drafts)
         
-        # Create input tensor with drafts
+        # Create input tensor with drafts (same as original)
         verification_input = input_ids.clone().to(self.device)
         for i, draft_token in enumerate(drafts):
             verification_input[0, current_position + i] = draft_token
         
         with torch.no_grad():
-            # THIS IS THE KEY PARALLEL VERIFICATION STEP!
-            # Single forward pass through target model for all draft tokens
-            outputs = self.target(
+            # Run target model (same as original)
+            Mp = self.target(
                 input_ids=verification_input[..., :current_position + gamma],
                 use_cache=False,
             )
             
-            # Extract logits for verification positions
-            # This gets logits for positions that correspond to our draft tokens
-            draft_logits = outputs.logits[..., current_position - 1:current_position + gamma - 1, :]
-            target_probs = self.logits_processor(draft_logits)
+            # Extract logits (same as original)
+            draft_logits = Mp.logits[..., current_position - 1:current_position + gamma - 1, :]
+            p = self.logits_processor(draft_logits)
             
-            # Verification loop - check each draft against target prediction
-            accepted_count = 0
-            accepted_tokens = []
+            # Get drafter probabilities
+            if q_probs is not None:
+                q = torch.tensor(q_probs, device=self.device)
+            else:
+                # FIX: Use target probabilities as fallback (no rejection sampling)
+                q = p.clone()  # Make q = p so fractions = 1.0
+            
+            # EXACT REJECTION SAMPLING FROM ORIGINAL
+            r = torch.rand(gamma, device=self.device)
+            fractions = p / q
+            n = gamma
+            
+            # DEBUG: Print rejection sampling values
+            print(f"DEBUG: r = {r}")
+            print(f"DEBUG: fractions shape = {fractions.shape}")
+            print(f"DEBUG: verification_input tokens = {verification_input[0, current_position:current_position + gamma]}")
             
             for i in range(gamma):
-                # Sample what target model would predict
-                target_prediction = self.logits_processor.sample(target_probs[0, i, :])
+                token_id = verification_input[0, current_position + i].item()
+                fraction_val = fractions[0, i, token_id].item()
+                r_val = r[i].item()
+                print(f"DEBUG: i={i}, token={token_id}, r={r_val:.4f}, fraction={fraction_val:.4f}, accept={r_val <= fraction_val}")
                 
-                # Compare with draft token
-                if target_prediction.item() == drafts[i]:
-                    # Draft accepted!
-                    accepted_count += 1
-                    accepted_tokens.append(drafts[i])
-                else:
-                    # Draft rejected, stop here
+                if r[i] > fractions[0, i, verification_input[0, current_position + i]]:  # ← FIXED: Use verification_input
+                    n = i
+                    print(f"DEBUG: REJECTED at position {i}")
                     break
             
-            # Generate one additional token from target model
-            if accepted_count == gamma:
-                # All drafts accepted, use last position for next token
-                next_token_logits = outputs.logits[..., current_position + gamma - 1, :]
+            print(f"DEBUG: Final accepted count = {n}/{gamma}")
+            
+            accepted_count = n
+            accepted_tokens = drafts[:n]
+            
+            # Generate next token (same as original)
+            if n == gamma:
+                p_p = Mp.logits[..., current_position + gamma - 1, :]
+                p_p = self.logits_processor(p_p)
             else:
-                # Some drafts rejected, use rejection position for next token
-                next_token_logits = target_probs[..., accepted_count, :]
+                # Max function for rejected drafts (same as original)
+                def max_fn(x):
+                    x_max = torch.where(x > 0, x, torch.zeros_like(x))
+                    x_max_sum = torch.sum(x_max, dim=-1, keepdim=True)
+                    return x_max / x_max_sum
+                p_p = max_fn(p[..., n, :] - q[0, n, :])
             
-            next_token_probs = self.logits_processor(next_token_logits)
-            next_token = self.logits_processor.sample(next_token_probs)
-            
-            return accepted_count, accepted_tokens, next_token.item()
+            next_token = self.logits_processor.sample(p_p).item()
+            return accepted_count, accepted_tokens, next_token
     
     def handle_request(self, data, client_address):
         """Handle incoming draft verification request"""
@@ -97,13 +117,14 @@ class TargetServer:
                 input_ids = torch.tensor(request['input_ids'], device=self.device)
                 drafts = request['drafts']
                 current_position = request['current_position']
+                q_probs = request.get('q_probs', None)  # Get drafter probabilities if available
                 
                 print(f"Received {len(drafts)} drafts for verification at position {current_position}")
                 
                 # Perform verification
                 start_time = time.time()
                 accepted_count, accepted_tokens, next_token = self.verify_drafts(
-                    input_ids, drafts, current_position
+                    input_ids, drafts, current_position, q_probs
                 )
                 verification_time = time.time() - start_time
                 
@@ -144,7 +165,7 @@ class TargetServer:
         try:
             while True:
                 # Wait for incoming request
-                data, client_address = self.sock.recvfrom(8192)
+                data, client_address = self.sock.recvfrom(65536)  # Increased buffer size
                 print(f"\nReceived request from {client_address}")
                 
                 # Handle the request
@@ -168,8 +189,8 @@ class TargetServer:
         print("Server socket closed")
 
 if __name__ == "__main__":
-    # Initialize target server on RTX 2090
-    server = TargetServer(port=12345, device="cuda:0")  # RTX 2090
+    # Initialize target server on L40s
+    server = TargetServer(port=5001, device="cuda:0")  # Port must match client
     
     try:
         server.run()

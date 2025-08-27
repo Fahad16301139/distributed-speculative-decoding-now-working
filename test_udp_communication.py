@@ -117,7 +117,7 @@ def main():
     print("=" * 50)
     
     # Server configuration
-    SERVER_IP = "10.100.192.209"  # Your RTX 2090 device IP (powerful one)
+    SERVER_IP = "127.0.0.1"  # localhost - running on same device
     SERVER_PORT = 12345
     
     print(f"Testing connection to {SERVER_IP}:{SERVER_PORT}")

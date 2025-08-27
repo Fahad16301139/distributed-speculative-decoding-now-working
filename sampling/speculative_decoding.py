@@ -124,7 +124,8 @@ def speculative_generate(
             input_ids[0, current_position + k] = xi
         drafts_speculated += corrected_gamma
         input_ids = input_ids.to(target.device)
-        
+        # ADD THIS AFTER line 127:
+input_ids[0, current_position + accepted_count:current_position + corrected_gamma] = self.tokenizer.pad_token_id
         # run target model on drafts and get logits of the previous tokens plus one more token
         Mp = target(
             input_ids=input_ids[..., :current_position + corrected_gamma],
