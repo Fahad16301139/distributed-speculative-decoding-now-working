@@ -2,14 +2,16 @@ import socket
 import pickle
 import torch
 import time
+import os
 from transformers import AutoTokenizer, AutoModelForCausalLM
 from utils.logits_processor import GreedyProcessor, NucleusProcessor
+from huggingface_hub import login
 
 class TargetServer:
-    def __init__(self, port=5001, device="cuda:0"):
+    def __init__(self, port=5001, device="cuda:0", hf_token=None):
         """
         Target Server - Runs on RTX 2090
-        Receives draft tokens and performs verification using target model
+        Receives draft tokens and performs verification using Llama 3.2 3B target model
         """
         self.port = port
         self.device = device
@@ -17,16 +19,27 @@ class TargetServer:
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)  # Increase receive buffer
         self.sock.bind(('', port))
         
-        # Load target model (larger, slower model) - matching DialoGPT family
+        # Authenticate with Hugging Face
+        if hf_token:
+            print("Authenticating with Hugging Face...")
+            login(hf_token)
+        elif os.getenv("HUGGING_FACE_HUB_TOKEN"):
+            print("Using Hugging Face token from environment variable...")
+            login(os.getenv("HUGGING_FACE_HUB_TOKEN"))
+        else:
+            print("No Hugging Face token provided. Trying to use cached credentials...")
+        
+        # Load target model (larger, slower model) - Official Meta Llama 3.2 3B
         print(f"Loading target model on {device}...")
-        self.tokenizer = AutoTokenizer.from_pretrained("microsoft/DialoGPT-medium")
+        self.tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-3.2-3B-Instruct")
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
         self.target = AutoModelForCausalLM.from_pretrained(
-            "microsoft/DialoGPT-medium",  # Larger model in same family
+            "meta-llama/Llama-3.2-3B-Instruct",  # Official Meta Llama 3.2 3B
             device_map=device,
             torch_dtype=torch.float16 if device != "cpu" else torch.float32,
-            use_safetensors=True  # Use safe tensor format to avoid security issues
+            use_safetensors=True,  # Use safe tensor format to avoid security issues
+            token=hf_token or os.getenv("HUGGING_FACE_HUB_TOKEN")  # Pass token for authentication
         )
         self.target.eval()
         
@@ -43,10 +56,7 @@ class TargetServer:
         """
         gamma = len(drafts)
         
-        # Create input tensor with drafts (same as original)
-        verification_input = input_ids.clone().to(self.device)
-        for i, draft_token in enumerate(drafts):
-            verification_input[0, current_position + i] = draft_token
+        verification_input = input_ids.to(self.device)
         
         with torch.no_grad():
             # Run target model (same as original)
@@ -59,30 +69,37 @@ class TargetServer:
             draft_logits = Mp.logits[..., current_position - 1:current_position + gamma - 1, :]
             p = self.logits_processor(draft_logits)
             
-            # Get drafter probabilities
+            # Get drafter probabilities for specific drafted tokens
             if q_probs is not None:
-                q = torch.tensor(q_probs, device=self.device)
+                print(f"DEBUG: Received q_probs = {q_probs}")
+                q_token_probs = torch.tensor(q_probs, device=self.device)  # [gamma] - probs for specific tokens
             else:
-                # FIX: Use target probabilities as fallback (no rejection sampling)
-                q = p.clone()  # Make q = p so fractions = 1.0
+                print("DEBUG: No q_probs provided, using fallback")
+                # Extract target probabilities for the specific drafted tokens as fallback
+                q_token_probs = torch.zeros(gamma, device=self.device)
+                for i in range(gamma):
+                    token_id = verification_input[0, current_position + i].item()
+                    q_token_probs[i] = p[0, i, token_id]
             
             # EXACT REJECTION SAMPLING FROM ORIGINAL
             r = torch.rand(gamma, device=self.device)
-            fractions = p / q
             n = gamma
             
-            # DEBUG: Print rejection sampling values
             print(f"DEBUG: r = {r}")
-            print(f"DEBUG: fractions shape = {fractions.shape}")
+            print(f"DEBUG: q_token_probs = {q_token_probs}")
             print(f"DEBUG: verification_input tokens = {verification_input[0, current_position:current_position + gamma]}")
             
             for i in range(gamma):
                 token_id = verification_input[0, current_position + i].item()
-                fraction_val = fractions[0, i, token_id].item()
-                r_val = r[i].item()
-                print(f"DEBUG: i={i}, token={token_id}, r={r_val:.4f}, fraction={fraction_val:.4f}, accept={r_val <= fraction_val}")
+                p_token_prob = p[0, i, token_id].item()  # Target model probability for this token
+                q_token_prob = q_token_probs[i].item()   # Drafter model probability for this token
                 
-                if r[i] > fractions[0, i, verification_input[0, current_position + i]]:  # ← FIXED: Use verification_input
+                fraction_val = p_token_prob / q_token_prob if q_token_prob > 0 else 1.0
+                r_val = r[i].item()
+                
+                print(f"DEBUG: i={i}, token={token_id}, p={p_token_prob:.4f}, q={q_token_prob:.4f}, r={r_val:.4f}, fraction={fraction_val:.4f}, accept={r_val <= fraction_val}")
+                
+                if r[i] > fraction_val:
                     n = i
                     print(f"DEBUG: REJECTED at position {i}")
                     break
@@ -97,12 +114,19 @@ class TargetServer:
                 p_p = Mp.logits[..., current_position + gamma - 1, :]
                 p_p = self.logits_processor(p_p)
             else:
-                # Max function for rejected drafts (same as original)
+                # Max function for rejected drafts - reconstruct sparse q distribution
                 def max_fn(x):
                     x_max = torch.where(x > 0, x, torch.zeros_like(x))
                     x_max_sum = torch.sum(x_max, dim=-1, keepdim=True)
                     return x_max / x_max_sum
-                p_p = max_fn(p[..., n, :] - q[0, n, :])
+                
+                # Create sparse q distribution for position n
+                rejected_token_id = verification_input[0, current_position + n].item()
+                q_sparse = torch.zeros_like(p[0, n, :])  # Fix: Remove batch dimension
+                if n < len(q_token_probs):
+                    q_sparse[rejected_token_id] = q_token_probs[n]
+                
+                p_p = max_fn(p[0, n, :] - q_sparse)
             
             next_token = self.logits_processor.sample(p_p).item()
             return accepted_count, accepted_tokens, next_token
